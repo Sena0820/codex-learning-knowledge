@@ -2,63 +2,156 @@
 
 ## まず結論
 
-GA4のイベントを1日1行に集計する例では、ビューで日付型と対象期間をそろえ、テーブルに日別の結果を保存する。Dataformの `ref()` は参照先の名前と依存関係を解決する。コンパイルでSQLと依存関係が決まり、実行でBigQuery上のデータが更新される。
+Dataformでマートを作るときは、**BigQueryで集計できるSQLを書く → SQLXで出力先・依存関係・検査を定義する → 実行して元データと照合する**、の順に考える。この演習では、GA4の公開サンプルから、Looker Studioで使える1日1行のテーブルを作る。
 
 ## これは何か
 
-Dataformでは、SQLXの `config` に作成するオブジェクトの種類や検査を書き、下の `SELECT` に中身を書く。複数のSQLXをつなげると、元データから集計結果までの道筋をコードで確認できる。
+SQLXは、BigQueryに渡す `SELECT` と、その結果をどう扱うかを指定する `config` を一つのファイルに書く形式。Dataformはコンパイルで参照先を解決してSQLと依存関係を組み立てる。実行すると、BigQueryがビューやテーブルを作り、検査クエリを実行する。
 
-## どこで使うか
+| 段階 | 何が分かるか |
+| --- | --- |
+| コンパイル | SQLXの設定が解決され、生成先と実行順が意図どおりか |
+| BigQueryで検証・プレビュー | ソースや列名が存在するか、SQLが通るか、どれくらい読み取るか |
+| 実行・照合 | 出力テーブルが作られ、期待する日付と指標が入ったか |
 
-GA4のBigQueryエクスポートを使い、Looker Studioでイベントの推移を見たいときに使う。この例のマートはGA4のプロパティ日付で1日1行。指標はイベント数、`page_view` イベント数、`session_start` イベント数とする。
+## 作りたいマートを決める
+
+| 項目 | この演習の定義 |
+| --- | --- |
+| 入力の1行 | GA4からエクスポートされた1イベント |
+| 出力の1行 | GA4のプロパティ日付で1日 |
+| 指標 | エクスポート行数、`page_view` の件数、`session_start` の件数 |
+| 対象期間 | 2021年1月1日〜7日 |
+| 出力先 | BigQueryの `ga4_mart_dev.mart_ga4_daily` |
+
+たとえば、同じ日に `session_start` が1行、`page_view` が2行あれば、日別マートには「イベント数3、ページビュー数2、セッション開始イベント数1」の1行が入る。この定義から、SQLは `GROUP BY report_date`、検査は「`report_date` がNULLにならず、一意であること」と決まる。セッション開始イベント数は、ここで数えたイベントの件数として扱う。
 
 ## 全体像
 
-| 構成 | 役割 | 粒度 |
-| --- | --- | --- |
-| GA4の日次エクスポート | 既存のイベントデータ | 1イベント1行 |
-| `definitions/stg_ga4_events.sqlx` | 対象期間を選び、日付を `DATE` 型に整えるビュー | 1イベント1行 |
-| `definitions/mart_ga4_daily.sqlx` | 日別件数のテーブルと品質検査を定義する | 1日1行 |
-| `workflow_settings.yaml` | 出力先プロジェクト、ロケーション、通常の出力用・検査用データセットを指定する | プロジェクト共通設定 |
-
-通常の出力先にはビューとテーブルができ、検査用データセットには違反行を返すビューができる。Looker Studioは日別テーブルを参照する。
-
-## よくある疑問
-
-### ビューを作ると何ができる？
-
-たとえばGA4に同じ日付の `session_start` が1行、`page_view` が2行あるとする。中間ビューは `event_date` を `report_date` に変換し、`event_name` と合わせて3行を返す。まだ件数の集計はしていない。
-
-ビューにはSQLの定義が保存され、参照時にBigQueryが元テーブルを読む。ビューだけを開けば、対象日が合っているか、日付変換で欠損がないかなどを、集計前の行で確認できる。小規模な処理はSQLXを1本にまとめることもでき、途中の結果を確認したいときや再利用するときに分ける価値がある。
-
-### `ref()` は何をしている？
-
-マート側では、次のように中間ビューを参照する。
-
-```sql
-FROM ${ref("stg_ga4_events")}
+```text
+GA4の公開サンプル（日別のイベントテーブル）
+  ↓  日付とイベント名を取り出す
+stg_ga4_events（ビュー、1イベント1行）
+  ↓  ref() で参照し、日別に集計
+mart_ga4_daily（テーブル、1日1行）
+  ├─ Dataformで日付のNULL・重複を検査
+  └─ Looker Studioで日別推移を表示
 ```
 
-Dataformは `ref()` を出力プロジェクト・データセットを含むビュー名に変換し、同時に「マートはこのビューに依存する」と記録する。両方を実行する場合、ビューが先になる。実際にビューから行を読む処理は、BigQueryが実行する `FROM` の役割。
+## 実装する
 
-### コンパイルと実行はどう違う？
+### 1. プロジェクト共通の出力先を指定する
 
-| 段階 | 確認すること |
-| --- | --- |
-| コンパイル | SQLXを解釈して参照先を解決し、BigQuery用のSQLと依存関係を作る。マートの列を追加したら、生成されたSQLと出力先を確認する。 |
-| 実行 | BigQueryがビューを作り、データを読んで集計テーブルを更新し、品質検査を実行する。テーブルに新しい列が反映されるのはこの段階。 |
+次の3ファイルを作る。Cloud ConsoleのDataformワークスペースでも、Dataform CLIで動かすローカルプロジェクトでも、同じ形で書ける。
 
-上の3行を `GROUP BY report_date` でまとめると、日別テーブルには「イベント数3、ページビュー数2、セッション開始イベント数1」の1行ができる。ビューで整えた行の形と、日別テーブルに保存された行の形をそれぞれ確認すると、役割が見えやすい。
+```text
+workflow_settings.yaml
+definitions/
+├── stg_ga4_events.sqlx
+└── mart_ga4_daily.sqlx
+```
 
-## 実務での見方
+`workflow_settings.yaml` に出力先を書く。`your-gcp-project` は自分の実行先に変更する。公開サンプルは `US` にあるため、通常出力用の `ga4_mart_dev` と検査用の `ga4_assertions_dev` も `US` に用意する。実行に使うアカウントには、ジョブの作成、入力の読み取り、出力先への書き込みが必要。
 
-- **数字がずれたとき**は、中間ビューの日付範囲とイベント行を先に確認し、マートの `COUNTIF` と `GROUP BY` を見る。
-- **1日1行を守りたいとき**は、日付のNULLと重複をアサーションで検査する。日付が全部揃っているかは、期待する日付一覧との照合で確認できる。
-- **定期更新に進むとき**は、GA4の日次エクスポートに遅れてイベントが加わるため、直近の日付を再集計できるようにする。増分更新は対象期間の再処理と行の更新条件を決めてから導入する。
+```yaml
+defaultProject: your-gcp-project
+defaultLocation: US
+defaultDataset: ga4_mart_dev
+defaultAssertionDataset: ga4_assertions_dev
+dataformCoreVersion: 3.2.0
+```
+
+### 2. 入力SELECTを書き、中間ビューにする
+
+まず次の `SELECT` 部分をBigQueryで確認する。ここで決めているのは「どのテーブルから何を読むか」。1イベント1行のまま、必要な2列だけを返す。
+
+`definitions/stg_ga4_events.sqlx`
+
+```sql
+config {
+  type: "view",
+  description: "GA4日次エクスポートの演習期間。1イベント1行。"
+}
+
+SELECT
+  PARSE_DATE('%Y%m%d', event_date) AS report_date,
+  event_name
+FROM `bigquery-public-data.ga4_obfuscated_sample_ecommerce.events_20*`
+WHERE _TABLE_SUFFIX BETWEEN '210101' AND '210107'
+```
+
+`events_20*` の `*` に当たる部分が `210101` などなので、読む日次テーブルを1月1日〜7日に絞れる。ビューにはこのSQLが保存され、ビューを参照した時点でBigQueryが元テーブルを読む。ビューに分けると、日付変換や入力範囲を集計の前に確認できる。
+
+### 3. 中間ビューを参照し、日別テーブルを定義する
+
+`definitions/mart_ga4_daily.sqlx`
+
+```sql
+config {
+  type: "table",
+  description: "GA4イベントの日別集計。1日1行。",
+  assertions: {
+    nonNull: ["report_date"],
+    uniqueKey: ["report_date"]
+  },
+  bigquery: {
+    partitionBy: "report_date"
+  }
+}
+
+SELECT
+  report_date,
+  COUNT(*) AS event_count,
+  COUNTIF(event_name = 'page_view') AS page_view_count,
+  COUNTIF(event_name = 'session_start') AS session_start_event_count
+FROM ${ref("stg_ga4_events")}
+GROUP BY report_date
+```
+
+- `ref("stg_ga4_events")` は、コンパイル時に `your-gcp-project.ga4_mart_dev.stg_ga4_events` への参照に変わる。同時に「ビューが先、マートが後」という依存関係が決まる。実際に行を読むのはBigQueryの `FROM`。
+- `GROUP BY report_date` が出力を1日1行にする。`partitionBy` は、その結果をBigQueryで日付ごとに格納するための設定。
+- `assertions` は、日付のNULLと重複を検出するビューを `ga4_assertions_dev` に作る。違反行が返ると検査が失敗する。
+
+### 4. コンパイルし、BigQueryで実行する
+
+1. Dataformでコンパイルし、中間ビュー、日別マート、2つの検査があることを確認する。
+2. 開発ワークスペースでワークフロー全体を実行する。CLIをセットアップ済みなら、プロジェクトのフォルダーで `dataform compile`、次に `dataform run` を使う。
+3. 出力先でビューとテーブルを開く。先にビュー、次に日別テーブルが作られ、最後に検査が通ったことを実行結果で確認する。
+
+### 5. マートの数字を元データと照合する
+
+1月1日の元テーブルを直接読み、マートの同日と3指標を比べる。`your-gcp-project` は同じ実行先に置き換える。
+
+```sql
+WITH expected AS (
+  SELECT
+    COUNT(*) AS event_count,
+    COUNTIF(event_name = 'page_view') AS page_view_count,
+    COUNTIF(event_name = 'session_start') AS session_start_event_count
+  FROM `bigquery-public-data.ga4_obfuscated_sample_ecommerce.events_20210101`
+)
+SELECT
+  (SELECT AS STRUCT * FROM expected) AS source_counts,
+  (
+    SELECT AS STRUCT event_count, page_view_count, session_start_event_count
+    FROM `your-gcp-project.ga4_mart_dev.mart_ga4_daily`
+    WHERE report_date = DATE '2021-01-01'
+  ) AS mart_counts
+```
+
+2つの結果が一致し、マートの日付が1月1日〜7日の7日分そろえば、マートとして確認できる。品質検査はNULL・重複を検出するため、日付の不足や指標の正しさは別に確かめる。Looker Studioには `mart_ga4_daily` をつなぎ、日付に `report_date`、指標に `event_count` の合計を指定する。
+
+## 定期更新に進むときの判断
+
+この演習の `type: "table"` は、実行のたびに指定期間の結果からテーブルを作り直す。処理範囲と読み取り量が小さい間はこの方式で結果を確認しやすい。
+
+長い履歴を毎日更新するなら、GA4の遅延到着を踏まえ、直近の数日を再集計して同じ日付の行を更新する設計を検討する。Dataformの増分テーブルでは、`config` 直下の `uniqueKey` が更新時の突き合わせに使われ、`assertions.uniqueKey` は結果の重複検査に使われる。初回に作る履歴範囲、毎回再集計する期間、欠損日の再処理方法を決めてから切り替える。
+
+Google Cloud上で定期実行する場合は、Dataformのリリース構成で使うコードを指定し、ワークフロー構成で実行する処理と時刻を指定する。入力のGA4日次テーブルが利用可能になるタイミングも、実行時刻の判断材料になる。
 
 ## 次回の確認
 
-日別テーブルに指標を1つ追加するなら、どのファイルを編集し、どの段階でBigQueryの列が増えるか。マート側のSQLXを編集し、コンパイル結果を確認したうえで実行する。変更後は元のGA4テーブルから同じ指標を数え、既知の1日で照合する。
+購入イベント数を1列追加する。マート側に `COUNTIF(event_name = 'purchase') AS purchase_event_count` を追加し、コンパイル後に実行する。元テーブルの1日分で同じ条件を数え、追加した列と照合する。日別という行の粒度と、中間ビューを先に実行する依存関係は、この変更でも共通する。
 
 ## 関連トピック
 
@@ -66,11 +159,13 @@ Dataformは `ref()` を出力プロジェクト・データセットを含むビ
 
 ## 参考リンク
 
-- [Dataformのテーブル・ビューの定義](https://docs.cloud.google.com/dataform/docs/create-tables)
-- [Dataformの依存関係と参照](https://docs.cloud.google.com/dataform/docs/dependencies)
+- [GA4 BigQuery公開サンプル](https://developers.google.com/analytics/bigquery/web-ecommerce-demo-dataset)
 - [Dataformのコンパイルと実行](https://docs.cloud.google.com/dataform/docs/configure-compilation)
+- [Dataformのテーブル・ビュー・増分テーブル](https://docs.cloud.google.com/dataform/docs/create-tables)
+- [Dataformの依存関係と参照](https://docs.cloud.google.com/dataform/docs/dependencies)
+- [Dataformの定期実行](https://docs.cloud.google.com/dataform/docs/schedule-runs)
 - [GA4 BigQuery Exportのスキーマと日次更新](https://support.google.com/analytics/answer/7029846?hl=ja)
 
 ## 更新履歴
 
-- 2026-12-27 初版。GA4の日別集計を例に、ビュー、参照、コンパイル、実行を整理。
+- 2026-12-27 GA4の日別集計を例に、設計、SQLXの実装、実行、元データ照合までの演習に整理。
